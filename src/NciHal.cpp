@@ -34,16 +34,15 @@ static void dump(const char* what, const uint8_t* d, size_t n) {
   ALOGI("%s(%zu): %s%s", what, n, s.c_str(), n > 64 ? "..." : "");
 }
 
-// ----------------------------------------------------------------------------------------------
-// packet routing
-// ----------------------------------------------------------------------------------------------
-
 void NciHal::onPacket(Packet&& p) {
   dump("chip->", p.data(), p.size());
-  // Vendor notifications (GID 0xE) carry the SLM information block / firmware error reports; the NFC
-  // stack must not see them.
   if (p[0] == 0x6E) {
-    if (p.size() > 4 && p[1] == 0x02) ALOGI("SLM info notification (%zu bytes)", p.size());
+    if (p.size() > 3 && p[1] == 0x02 && p[3] == 0x02) {
+      ALOGE("controller reported a firmware fault (6E 02 .. 02 ..)");
+      onFirmwareFault();
+    } else if (p.size() > 4 && p[1] == 0x02) {
+      ALOGI("SLM info notification (%zu bytes)", p.size());
+    }
     return;
   }
   DataCb cb;
@@ -55,8 +54,78 @@ void NciHal::onPacket(Packet&& p) {
       return;
     }
     cb = dataCb_;
+    if (p[0] == 0x00 && mfcSwallow_ > 0) {
+      mfcSwallow_--;
+      cv_.notify_all();
+      return;
+    }
+  }
+  if (p[0] == 0x00 && mfcActive_) {
+    NxpExt::analyzeMfcResponse(&p);
+  } else if (p[0] == 0x61 && p[1] == 0x05) {
+    bool mfc = false;
+    if (!NxpExt::processActivation(&p, emvProfile_, felicaReader_, legacyMfc_, &mfc)) {
+      mfcActive_ = false;
+      return;
+    }
+    mfcActive_ = mfc;
   }
   if (cb) cb(p.data(), p.size());
+}
+
+void NciHal::reply(Packet rsp) {
+  std::thread([this, rsp = std::move(rsp)] {
+    usleep(3000);
+    DataCb cb;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      cb = dataCb_;
+    }
+    if (cb) cb(rsp.data(), rsp.size());
+  }).detach();
+}
+
+bool NciHal::sendSwallowed(const Packet& pkt) {
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    mfcSwallow_ = 1;
+  }
+  dump("->chip", pkt.data(), pkt.size());
+  if (!tml_.write(pkt.data(), pkt.size())) {
+    std::lock_guard<std::mutex> l(mu_);
+    mfcSwallow_ = 0;
+    return false;
+  }
+  std::unique_lock<std::mutex> l(mu_);
+  bool done = cv_.wait_for(l, std::chrono::milliseconds(1000), [this] { return mfcSwallow_ == 0; });
+  if (!done) {
+    mfcSwallow_ = 0;
+    ALOGW("MIFARE auxiliary command: no response");
+  }
+  return done;
+}
+
+int NciHal::writeMfc(const uint8_t* data, size_t len) {
+  MfcRequest r;
+  if (!NxpExt::buildMfcRequest(data, len, &r)) {
+    dump("->chip", data, len);
+    return tml_.write(data, len) ? static_cast<int>(len) : 0;
+  }
+  if (!r.pre.empty()) sendSwallowed(r.pre);
+  dump("->chip", r.main.data(), r.main.size());
+  if (!tml_.write(r.main.data(), r.main.size())) return 0;
+  if (!r.post.empty()) sendSwallowed(r.post);
+  return static_cast<int>(len);
+}
+
+void NciHal::onFirmwareFault() {
+  fwFault_ = true;
+  std::thread([this] {
+    tml_.power(0);
+    usleep(20000);
+    tml_.power(1);
+    emit(EVT_ERROR, ST_FAILED);
+  }).detach();
 }
 
 void NciHal::emit(uint8_t event, uint8_t status) {
@@ -92,7 +161,6 @@ bool NciHal::exchange(const Packet& cmd, Packet* rsp, int timeoutMs) {
   dump("->chip", cmd.data(), cmd.size());
   if (!tml_.write(cmd.data(), cmd.size())) return false;
   Packet r;
-  // response: message type RSP (0b010) with the same GID/OID
   if (!waitPacket(&r, 0xE0, 0x40, cmd[1] & 0x3F, timeoutMs)) {
     ALOGW("no response to %02x %02x", cmd[0], cmd[1]);
     return false;
@@ -101,20 +169,16 @@ bool NciHal::exchange(const Packet& cmd, Packet* rsp, int timeoutMs) {
   return true;
 }
 
-// ----------------------------------------------------------------------------------------------
-// bring-up
-// ----------------------------------------------------------------------------------------------
-
 bool NciHal::resetAndInit(uint32_t* fwVersion) {
   Packet rsp;
-  if (!exchange({0x20, 0x00, 0x01, 0x00}, &rsp)) return false;  // CORE_RESET, keep configuration
+  if (!exchange({0x20, 0x00, 0x01, 0x00}, &rsp)) return false;
   Packet ntf;
-  if (!waitPacket(&ntf, 0xE0, 0x60, 0x00, 1000)) return false;  // CORE_RESET_NTF
+  if (!waitPacket(&ntf, 0xE0, 0x60, 0x00, 1000)) return false;
   if (ntf.size() >= 3 + 9 && fwVersion) {
     size_t n = ntf.size();
     *fwVersion = (static_cast<uint32_t>(ntf[n - 3]) << 16) | (static_cast<uint32_t>(ntf[n - 2]) << 8) | ntf[n - 1];
   }
-  return exchange({0x20, 0x01, 0x02, 0x00, 0x00}, &rsp);  // CORE_INIT (NCI 2.0)
+  return exchange({0x20, 0x01, 0x02, 0x00, 0x00}, &rsp);
 }
 
 bool NciHal::bringUp(uint32_t* fwVersion) {
@@ -129,14 +193,9 @@ bool NciHal::bringUp(uint32_t* fwVersion) {
   return false;
 }
 
-bool NciHal::updateFirmware() {
-  std::vector<uint8_t> image;
-  if (!Slink::loadImage(kFirmware, &image)) {
-    ALOGE("cannot load %s", kFirmware);
-    return false;
-  }
+bool NciHal::updateFirmware(const std::vector<uint8_t>& image) {
   ALOGI("downloading firmware %06x over SLINK", Slink::imageVersion(image));
-  tml_.stopReader();  // also closes the descriptor
+  tml_.stopReader();
   if (!tml_.open(kDevNode)) return false;
   bool ok = Slink::download(tml_, image);
   tml_.power(0);
@@ -144,6 +203,32 @@ bool NciHal::updateFirmware() {
   tml_.startReader([this](Packet&& p) { onPacket(std::move(p)); });
   ALOGI("firmware download %s", ok ? "done" : "FAILED");
   return ok;
+}
+
+// Restores the verified image when the controller runs another version or is silent. Bounded by
+// kMaxUpdateAttempts per call and kMaxFailedUpdates in a row.
+bool NciHal::ensureFirmware(uint32_t* fw, bool* up) {
+  *up = bringUp(fw);
+  std::vector<uint8_t> image;
+  if (!Slink::loadVerifiedImage(kFirmware, &image)) return *up;
+  const uint32_t want = Slink::imageVersion(image);
+  for (int attempt = 0; attempt < kMaxUpdateAttempts && (!*up || *fw != want); attempt++) {
+    if (failedUpdates_ >= kMaxFailedUpdates) {
+      ALOGE("%d firmware writes in a row failed: not writing again until the service restarts", failedUpdates_);
+      break;
+    }
+    ALOGW("controller firmware %06x, image %06x (%s): updating (attempt %d)", *fw, want,
+          *up ? "mismatch" : "no answer", attempt + 1);
+    bool wrote = updateFirmware(image);
+    *up = bringUp(fw);
+    if (wrote && *up && *fw == want) {
+      failedUpdates_ = 0;
+      fwFault_ = false;
+      break;
+    }
+    failedUpdates_++;
+  }
+  return *up;
 }
 
 bool NciHal::open(EventCb ev, DataCb data) {
@@ -154,6 +239,18 @@ bool NciHal::open(EventCb ev, DataCb data) {
   slm_.load(kSlmConf);
   rf_.load(kRfConf);
   {
+    uint32_t v = 0;
+    mfcReaderEnabled_ = nxp_.getNum("MIFARE_READER_ENABLE", &v) && v != 0;
+    legacyMfc_ = nxp_.getNum("LEGACY_MIFARE_READER", &v) && v != 0;
+    mfcActive_ = false;
+    emvProfile_ = false;
+    felicaReader_ = false;
+  }
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    mfcSwallow_ = 0;
+  }
+  {
     std::lock_guard<std::mutex> l(mu_);
     evCb_ = std::move(ev);
     dataCb_ = std::move(data);
@@ -163,15 +260,9 @@ bool NciHal::open(EventCb ev, DataCb data) {
   if (!tml_.open(kDevNode)) return false;
   tml_.startReader([this](Packet&& p) { onPacket(std::move(p)); });
 
-  std::vector<uint8_t> image;
-  bool haveImage = Slink::loadImage(kFirmware, &image);
   uint32_t fw = 0;
-  bool up = bringUp(&fw);
-  if (haveImage && (!up || fw != Slink::imageVersion(image))) {
-    ALOGW("controller firmware %06x, image %06x (%s): updating", fw, Slink::imageVersion(image),
-          up ? "mismatch" : "no answer");
-    if (updateFirmware()) up = bringUp(&fw);
-  }
+  bool up = false;
+  ensureFirmware(&fw, &up);
   if (!up) {
     ALOGE("NFC controller is not responding");
     {
@@ -211,18 +302,12 @@ bool NciHal::preDiscover() {
     std::lock_guard<std::mutex> l(mu_);
     if (!opened_) return false;
   }
-  // The stack waits for the completion event after a successful preDiscover(); deliver it once the
-  // binder call has returned.
   std::thread([this] {
     usleep(2000);
     emit(EVT_PRE_DISCOVER_CPLT, ST_OK);
   }).detach();
   return true;
 }
-
-// ----------------------------------------------------------------------------------------------
-// post-init vendor configuration
-// ----------------------------------------------------------------------------------------------
 
 bool NciHal::setConfigRaw(const Packet& cmd) {
   Packet rsp;
@@ -236,15 +321,13 @@ bool NciHal::setConfigRaw(const Packet& cmd) {
 
 bool NciHal::sendConfig(const char* key, const NxpConf& c) {
   Packet b;
-  if (!c.getBytes(key, &b) || b.size() < 3) return true;  // not configured
+  if (!c.getBytes(key, &b) || b.size() < 3) return true;
   return setConfigRaw(b);
 }
 
-// CORE_GET_CONFIG for one 2 byte vendor parameter (A0 xx); returns the parameter value.
 bool NciHal::getConfig(uint8_t param, Packet* value) {
   Packet rsp;
   if (!exchange({0x20, 0x03, 0x03, 0x01, 0xA0, param}, &rsp)) return false;
-  // 40 03 len | status | count | A0 pp vlen value...
   if (rsp.size() < 9 || rsp[3] != 0 || rsp[4] != 1) return false;
   size_t vlen = rsp[7];
   if (rsp.size() < 8 + vlen) return false;
@@ -255,9 +338,9 @@ bool NciHal::getConfig(uint8_t param, Packet* value) {
 void NciHal::configBurst() {
   sendConfig("SLM_CORE_RF_FIELD", slm_);
   sendConfig("SLM_CORE_RF_FIELD_EXT", slm_);
-  sendConfig("NXP_ACT_PROP_EXTN", nxp_);              // 2F 02 00: controller information
-  setConfigRaw({0x20, 0x02, 0x05, 0x01, 0xA0, 0x07, 0x01, 0x03});  // VEN_CFG: default
-  {  // clock configuration (A0 02/03/04): read back as one query, never rewritten
+  sendConfig("NXP_ACT_PROP_EXTN", nxp_);
+  setConfigRaw({0x20, 0x02, 0x05, 0x01, 0xA0, 0x07, 0x01, 0x03});
+  {
     Packet rsp;
     if (exchange({0x20, 0x03, 0x07, 0x03, 0xA0, 0x02, 0xA0, 0x03, 0xA0, 0x04}, &rsp)) dump("clock cfg", rsp.data(), rsp.size());
   }
@@ -282,14 +365,13 @@ void NciHal::configBurst() {
   getConfig(0xD4, nullptr);
   if (nxp_.getNum("NXP_CHINA_TIANJIN_RF_ENABLED", &tianjin) && tianjin == 1 && getConfig(0x14, &v) &&
       v.size() == 0x20 && v[1] != 0) {
-    // "Setting Non-Mifare reader for china tianjin"
     v[1] = 0;
     Packet cmd = {0x20, 0x02, static_cast<uint8_t>(4 + v.size()), 0x01, 0xA0, 0x14, static_cast<uint8_t>(v.size())};
     cmd.insert(cmd.end(), v.begin(), v.end());
     setConfigRaw(cmd);
   }
-  sendConfig("NXP_CORE_RF_FIELD", nxp_);                                   // A0 62
-  setConfigRaw({0x20, 0x02, 0x06, 0x01, 0xA0, 0xF3, 0x02, 0x10, 0x27});  // standby/idle timer
+  sendConfig("NXP_CORE_RF_FIELD", nxp_);
+  setConfigRaw({0x20, 0x02, 0x06, 0x01, 0xA0, 0xF3, 0x02, 0x10, 0x27});
   if (getConfig(0x85, &v) && v.size() == 4 && !(v[3] & 0x10)) {
     v[3] |= 0x10;
     Packet cmd = {0x20, 0x02, 0x08, 0x01, 0xA0, 0x85, 0x04};
@@ -307,7 +389,7 @@ bool NciHal::coreInitialized() {
   }
   configBurst();
   uint32_t fw = 0;
-  bool ok = resetAndInit(&fw);  // apply the configuration
+  bool ok = resetAndInit(&fw);
   {
     std::lock_guard<std::mutex> l(mu_);
     internal_ = false;
@@ -316,28 +398,39 @@ bool NciHal::coreInitialized() {
   return ok;
 }
 
-// ----------------------------------------------------------------------------------------------
-// stack traffic
-// ----------------------------------------------------------------------------------------------
-
 int NciHal::write(const uint8_t* data, size_t len) {
   if (!opened_ || len < 3) return 0;
-  // Android vendor commands (get caps, observe mode, polling frames...): unknown to this firmware.
+  // GID 0xF / OID 0xC (Android vendor commands) is not implemented by the controller; reject it.
   if (len >= 4 && data[0] == 0x2F && data[1] == 0x0C) {
-    Packet rsp = {0x4F, 0x0C, 0x02, data[3], 0x01};  // STATUS_REJECTED
-    std::thread([this, rsp] {
-      usleep(3000);
-      DataCb cb;
-      {
-        std::lock_guard<std::mutex> l(mu_);
-        cb = dataCb_;
-      }
-      if (cb) cb(rsp.data(), rsp.size());
-    }).detach();
+    reply({0x4F, 0x0C, 0x02, data[3], 0x01});
     return static_cast<int>(len);
   }
-  dump("->chip", data, len);
-  return tml_.write(data, len) ? static_cast<int>(len) : 0;
+  if (len >= 4 && data[0] == 0xFE && data[1] == 0xFE && data[2] == 0xFE) {
+    felicaReader_ = data[3] != 0;
+    reply({0x00, 0x00, 0x00, 0x00});
+    return static_cast<int>(len);
+  }
+  if (mfcActive_ && !legacyMfc_ && data[0] == 0x00) return writeMfc(data, len);
+
+  Packet cmd(data, data + len);
+  if (len >= 8 && cmd[0] == 0x20 && cmd[1] == 0x02 && cmd[2] == 0x05 && cmd[3] == 0x01 && cmd[4] == 0xA0 &&
+      cmd[5] == 0x44 && cmd[6] == 0x01) {
+    emvProfile_ = cmd[7] == 0x01;
+  }
+  if (emvProfile_ && len >= 4 && cmd[0] == 0x21 && cmd[1] == 0x03) {
+    cmd = {0x21, 0x03, 0x05, 0x02, 0x00, 0x01, 0x01, 0x01};
+  } else if (mfcReaderEnabled_ && len >= 4 && len <= 252 && cmd[0] == 0x21 && cmd[1] == 0x00) {
+    cmd.push_back(0x80);
+    cmd.push_back(0x01);
+    cmd.push_back(0x80);
+    cmd[2] += 3;
+    cmd[3] += 1;
+    mfcActive_ = false;
+  } else if (len == 3 && cmd[0] == 0x00 && cmd[1] == 0x00 && cmd[2] == 0x00) {
+    cmd = {0x2F, 0x11, 0x00};
+  }
+  dump("->chip", cmd.data(), cmd.size());
+  return tml_.write(cmd.data(), cmd.size()) ? static_cast<int>(len) : 0;
 }
 
 bool NciHal::close(bool hostSwitchedOff) {
@@ -348,7 +441,6 @@ bool NciHal::close(bool hostSwitchedOff) {
     opened_ = false;
     internal_ = true;
   }
-  // card emulation / VEN behaviour while NFC is off (same as the stock HAL)
   setConfigRaw({0x20, 0x02, 0x05, 0x01, 0xA0, 0x07, 0x01, 0x02});
   Packet rsp;
   if (exchange({0x20, 0x00, 0x01, 0x00}, &rsp)) {

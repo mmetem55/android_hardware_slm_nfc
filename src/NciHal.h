@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// HAL core for the SLM NFC controller. Behaviour is a clean-room reimplementation of what the stock
-// Transsion/NXP "pn8x" HAL does on this phone (captured with strace on /dev/pn553 and the HAL's
-// logs, plus decompilation of nfc_nci_nxp.so):
-//   open()            power cycle, CORE_RESET + CORE_INIT to read the firmware version, SLINK update
-//                     when the version differs from /vendor/etc/firmware_slm.bin, event OPEN_CPLT
-//   write()           transparent NCI pass-through; Android vendor commands (GID 0xF/OID 0xC) that the
-//                     firmware does not know are answered locally with STATUS_REJECTED
-//   coreInitialized() the vendor configuration burst derived from libnfc-nxp.conf / libnfc-slm.conf
-//                     / libnfc-nxp_RF.conf, closing with CORE_RESET + CORE_INIT, event POST_INIT_CPLT
-//   close()           VEN_CFG for card emulation in phone-off, CORE_RESET, event CLOSE_CPLT
-// Vendor notifications from the controller (GID 0xE, e.g. 6E 02 <slm info>) are consumed here.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -19,6 +9,7 @@
 #include <vector>
 
 #include "NxpConf.h"
+#include "NxpExt.h"
 #include "Tml.h"
 
 namespace slm_nfc {
@@ -36,13 +27,16 @@ class NciHal {
   static constexpr const char* kSlmConf = "/vendor/etc/libnfc-slm.conf";
   static constexpr const char* kRfConf = "/vendor/etc/libnfc-nxp_RF.conf";
   static constexpr const char* kFirmware = "/vendor/etc/firmware_slm.bin";
+  // Firmware write limits: per bring-up, and consecutive failures before writes stop until restart.
+  static constexpr int kMaxUpdateAttempts = 3;
+  static constexpr int kMaxFailedUpdates = 3;
 
   bool open(EventCb ev, DataCb data);
   bool close(bool hostSwitchedOff);
   bool coreInitialized();
   bool powerCycle();
-  bool preDiscover();  // no vendor action needed; completes immediately with PRE_DISCOVER_CPLT
-  int write(const uint8_t* data, size_t len);  // returns bytes accepted, 0 on failure
+  bool preDiscover();
+  int write(const uint8_t* data, size_t len);
   const NxpConf& conf() const { return nxp_; }
   static void setVerbose(bool v);
   static bool verbose();
@@ -56,11 +50,16 @@ class NciHal {
   bool waitPacket(Packet* out, uint8_t b0mask, uint8_t b0val, uint8_t oid, int timeoutMs);
   bool resetAndInit(uint32_t* fwVersion);
   bool bringUp(uint32_t* fwVersion);
-  bool updateFirmware();
+  bool updateFirmware(const std::vector<uint8_t>& image);
+  bool ensureFirmware(uint32_t* fw, bool* up);
+  void onFirmwareFault();
   bool sendConfig(const char* key, const NxpConf& c);
   bool setConfigRaw(const Packet& cmd);
   bool getConfig(uint8_t param, Packet* value);
   void configBurst();
+  void reply(Packet rsp);
+  int writeMfc(const uint8_t* data, size_t len);
+  bool sendSwallowed(const Packet& pkt);
 
   Tml tml_;
   NxpConf nxp_, slm_, rf_;
@@ -71,6 +70,14 @@ class NciHal {
   std::deque<Packet> queue_;
   bool internal_ = false;
   bool opened_ = false;
+  int failedUpdates_ = 0;
+  bool mfcReaderEnabled_ = false;
+  bool legacyMfc_ = false;
+  std::atomic<bool> mfcActive_{false};
+  std::atomic<bool> emvProfile_{false};
+  std::atomic<bool> felicaReader_{false};
+  int mfcSwallow_ = 0;
+  bool fwFault_ = false;
 };
 
 }  // namespace slm_nfc

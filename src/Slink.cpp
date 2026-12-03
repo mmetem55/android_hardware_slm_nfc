@@ -4,6 +4,8 @@
 #include <android/log.h>
 #include <unistd.h>
 
+#include "Sha256.h"
+
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -37,6 +39,36 @@ bool Slink::loadImage(const std::string& path, std::vector<uint8_t>* image) {
   return image->size() == kImageSize;
 }
 
+bool Slink::loadVerifiedImage(const std::string& path, std::vector<uint8_t>* image) {
+  if (!loadImage(path, image)) {
+    ALOGE("firmware image %s missing or not %zu bytes", path.c_str(), kImageSize);
+    return false;
+  }
+  const std::vector<uint8_t>& d = *image;
+  uint32_t ver = imageVersion(d);
+  size_t blank = 0, ff = 0;
+  for (uint8_t b : d) {
+    blank += b == 0x00;
+    ff += b == 0xFF;
+  }
+  if (d[0] != 0x02 || ver == 0 || ver == 0xFFFFFF || blank > kImageSize / 2 ||
+      ff > kImageSize / 2) {
+    ALOGE("firmware image %s fails the structural checks (vector %02x version %06x)", path.c_str(), d[0], ver);
+    return false;
+  }
+  std::ifstream f(path + ".sha256");
+  std::string want;
+  if (!(f >> want) || want.size() != 64) {
+    ALOGE("firmware checksum %s.sha256 missing or malformed", path.c_str());
+    return false;
+  }
+  if (sha256Hex(d.data(), d.size()) != want) {
+    ALOGE("firmware image %s does not match its SHA-256: refusing to write it", path.c_str());
+    return false;
+  }
+  return true;
+}
+
 uint32_t Slink::imageVersion(const std::vector<uint8_t>& image) {
   if (image.size() < kVersionOffset + 3) return 0;
   return (static_cast<uint32_t>(image[kVersionOffset]) << 16) | (static_cast<uint32_t>(image[kVersionOffset + 1]) << 8) |
@@ -68,7 +100,7 @@ bool Slink::bank(Tml& tml, int index, const uint8_t* data, uint32_t size) {
     uint16_t c = crc16(pkt + 3, 1024);
     pkt[1027] = static_cast<uint8_t>(c >> 8);
     pkt[1028] = static_cast<uint8_t>(c);
-    if (off + 1024 >= size) pkt[0] = 0x04;  // last block
+    if (off + 1024 >= size) pkt[0] = 0x04;
     for (;;) {
       size_t sent = 0;
       while (sent < sizeof(pkt)) {
@@ -98,10 +130,8 @@ bool Slink::bank(Tml& tml, int index, const uint8_t* data, uint32_t size) {
 
 bool Slink::download(Tml& tml, const std::vector<uint8_t>& image) {
   if (image.size() != kImageSize) return false;
-  if (!tml.power(2)) return false;  // download mode
+  if (!tml.power(2)) return false;
   usleep(100000);
-  // The stock HAL erases first; this controller answers the erase with status 0xFF and the banks are
-  // accepted without it (and the factory info area is preserved), so it is not issued here.
   const uint32_t half = kImageSize / 2;
   return bank(tml, 1, image.data(), half) && bank(tml, 2, image.data() + half, half);
 }

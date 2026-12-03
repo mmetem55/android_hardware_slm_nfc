@@ -33,7 +33,7 @@ class Nfc : public BnNfc {
   static void onClientDeath(void* cookie);
 
   slm_nfc::NciHal hal_;
-  std::mutex lock_;  // serialises open/close/coreInitialized/powerCycle
+  std::mutex lock_;
   std::mutex cbLock_;
   std::shared_ptr<INfcClientCallback> callback_;
   AIBinder_DeathRecipient* deathRecipient_ = nullptr;

@@ -1,8 +1,4 @@
-// SLM (Wenbo) NFC controller HAL for the Infinix X6837 (Hot 40 Pro).
-//
-// The NFC controller of this phone is an 8051 based SLM chip, not an NXP PN557: it runs
-// /vendor/etc/firmware_slm.bin and is updated through the "SLINK" bootloader protocol. NXP's own HAL
-// (hardware/nxp/nfc) corrupts it. See README.md for the protocol and the reverse engineering notes.
+// Android.bp for the SLM NFC HAL (AIDL android.hardware.nfc).
 
 cc_defaults {
     name: "slm_nfc_defaults",
@@ -25,6 +21,8 @@ cc_binary {
         "src/NciHal.cpp",
         "src/Nfc.cpp",
         "src/NxpConf.cpp",
+        "src/NxpExt.cpp",
+        "src/Sha256.cpp",
         "src/Slink.cpp",
         "src/Tml.cpp",
         "src/main.cpp",
@@ -40,6 +38,7 @@ cc_binary {
         "slm_nfc_libnfc-slm.conf",
         "slm_nfc_libnfc-nxp_RF.conf",
         "slm_nfc_firmware_slm.bin",
+        "slm_nfc_firmware_slm.bin.sha256",
     ],
 }
 
@@ -75,5 +74,12 @@ prebuilt_etc {
     name: "slm_nfc_firmware_slm.bin",
     src: "firmware/firmware_slm.bin",
     filename: "firmware_slm.bin",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "slm_nfc_firmware_slm.bin.sha256",
+    src: "firmware/firmware_slm.bin.sha256",
+    filename: "firmware_slm.bin.sha256",
     vendor: true,
 }

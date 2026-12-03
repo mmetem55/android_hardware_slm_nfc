@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// Parser for the NXP style libnfc-*.conf files:  KEY=0x12 | KEY=34 | KEY="str" | KEY={ 01, 02, ... }
 #pragma once
 
 #include <cstdint>
@@ -11,7 +10,6 @@ namespace slm_nfc {
 
 class NxpConf {
  public:
-  // Merge another file into this set (later files win). Returns false if unreadable.
   bool load(const std::string& path);
 
   bool getNum(const std::string& key, uint32_t* out) const;

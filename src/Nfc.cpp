@@ -66,7 +66,6 @@ ndk::ScopedAStatus Nfc::coreInitialized() {
 }
 
 ndk::ScopedAStatus Nfc::factoryReset() {
-  // The controller keeps no host side state worth wiping.
   return ndk::ScopedAStatus::ok();
 }
 
@@ -98,7 +97,6 @@ ndk::ScopedAStatus Nfc::controlGranted(NfcStatus* _aidl_return) {
   return ndk::ScopedAStatus::ok();
 }
 
-// Same keys and defaults the stock HAL reads from libnfc-nxp.conf.
 ndk::ScopedAStatus Nfc::getConfig(NfcConfig* _aidl_return) {
   slm_nfc::NxpConf c;
   c.load(slm_nfc::NciHal::kNxpConf);
@@ -121,7 +119,7 @@ ndk::ScopedAStatus Nfc::getConfig(NfcConfig* _aidl_return) {
   if (c.getBytes("OFF_HOST_SIM_PIPE_IDS", &b)) cfg.offHostSimPipeIds.assign(b.begin(), b.end());
   if (c.getBytes("OFFHOST_ROUTE_UICC", &b)) cfg.offHostRouteUicc.assign(b.begin(), b.end());
   if (c.getBytes("OFFHOST_ROUTE_ESE", &b)) cfg.offHostRouteEse.assign(b.begin(), b.end());
-  if (c.getBytes("NFA_PROPRIETARY_CFG", &b) && b.size() == 10) {
+  if (c.getBytes("NFA_PROPRIETARY_CFG", &b) && b.size() >= 9) {
     cfg.nfaProprietaryCfg.protocol18092Active = static_cast<int8_t>(b[0]);
     cfg.nfaProprietaryCfg.protocolBPrime = static_cast<int8_t>(b[1]);
     cfg.nfaProprietaryCfg.protocolDual = static_cast<int8_t>(b[2]);
@@ -131,7 +129,7 @@ ndk::ScopedAStatus Nfc::getConfig(NfcConfig* _aidl_return) {
     cfg.nfaProprietaryCfg.discoveryPollKovio = static_cast<int8_t>(b[6]);
     cfg.nfaProprietaryCfg.discoveryPollBPrime = static_cast<int8_t>(b[7]);
     cfg.nfaProprietaryCfg.discoveryListenBPrime = static_cast<int8_t>(b[8]);
-    cfg.nfaProprietaryCfg.protocolChineseId = static_cast<int8_t>(b[9]);
+    cfg.nfaProprietaryCfg.protocolChineseId = static_cast<int8_t>(b.size() > 9 ? b[9] : 0x84);
   } else {
     cfg.nfaProprietaryCfg = {static_cast<int8_t>(0xFF), static_cast<int8_t>(0xFF), static_cast<int8_t>(0xFF),
                              static_cast<int8_t>(0xFF), static_cast<int8_t>(0xFF), static_cast<int8_t>(0xFF),

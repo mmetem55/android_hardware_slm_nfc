@@ -15,7 +15,6 @@ bool NxpConf::load(const std::string& path) {
   if (!f) return false;
   std::stringstream ss;
   ss << f.rdbuf();
-  // strip comments ('#' to end of line); the files never contain '#' inside strings
   std::string text;
   {
     std::string line;
@@ -36,7 +35,7 @@ bool NxpConf::load(const std::string& path) {
     std::string key = text.substr(ks, i - ks);
     size_t j = i;
     while (j < n && (text[j] == ' ' || text[j] == '\t')) j++;
-    if (j >= n || text[j] != '=') continue;  // not an assignment
+    if (j >= n || text[j] != '=') continue;
     j++;
     while (j < n && (text[j] == ' ' || text[j] == '\t')) j++;
     Value v;

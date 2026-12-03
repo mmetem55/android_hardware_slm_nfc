@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// Transport to the NFC controller: /dev/pn553 (I2C + IRQ + VEN/DWL power pins behind ioctls).
 #pragma once
 
 #include <atomic>
@@ -10,6 +9,7 @@
 
 namespace slm_nfc {
 
+// Transport to /dev/pn553: power control ioctls, I2C transfers and the NCI reader thread.
 class Tml {
  public:
   using PacketCb = std::function<void(std::vector<uint8_t>&&)>;
@@ -20,15 +20,11 @@ class Tml {
   void close();
   bool isOpen() const { return fd_ >= 0; }
 
-  // NFC_SET_PWR: 0 off, 1 normal mode, 2 download mode (DWL high, VEN toggle), 4 DWL high, 6 DWL low
   bool power(unsigned long mode);
 
-  // One I2C transfer; retries a few times while the controller sleeps (address NACK).
   bool write(const uint8_t* data, size_t len);
-  // Raw read used by the download protocol (non blocking, polls until timeout).
   int readPoll(uint8_t* buf, size_t len, int timeoutMs);
 
-  // Reader thread: NCI packets (3 byte header + payload) are delivered through cb.
   void startReader(PacketCb cb);
   void stopReader();
 

@@ -21,7 +21,12 @@ namespace slm_nfc {
 
 bool Tml::open(const char* node) {
   if (fd_ >= 0) return true;
-  fd_ = ::open(node, O_RDWR);
+  // The driver admits a single user; retry while a previous close completes.
+  for (int i = 0; i < 20; i++) {
+    fd_ = ::open(node, O_RDWR);
+    if (fd_ >= 0 || errno != EBUSY) break;
+    usleep(50000);
+  }
   if (fd_ < 0) {
     ALOGE("open(%s): %s", node, strerror(errno));
     return false;
@@ -51,7 +56,6 @@ bool Tml::write(const uint8_t* data, size_t len) {
   for (int attempt = 0; attempt < 5; attempt++) {
     ssize_t r = ::write(fd_, data, len);
     if (r == static_cast<ssize_t>(len)) return true;
-    // the controller NACKs its address while in standby; give it time to wake up
     if (r < 0 && (errno == EIO || errno == ENXIO || errno == EREMOTEIO || errno == EAGAIN)) {
       usleep(5000);
       continue;
@@ -82,7 +86,7 @@ int Tml::readPoll(uint8_t* buf, size_t len, int timeoutMs) {
 bool Tml::readFull(uint8_t* buf, size_t len) {
   size_t got = 0;
   while (got < len && !stop_) {
-    ssize_t r = ::read(fd_, buf + got, len - got);  // blocks until the IRQ line is raised
+    ssize_t r = ::read(fd_, buf + got, len - got);
     if (r <= 0) {
       if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
       return false;
@@ -115,7 +119,6 @@ void Tml::startReader(PacketCb cb) {
 void Tml::stopReader() {
   stop_ = true;
   if (reader_.joinable()) {
-    // closing the descriptor makes the driver's flush() wake a reader blocked on the IRQ
     int fd = fd_;
     if (fd >= 0) {
       fd_ = -1;
